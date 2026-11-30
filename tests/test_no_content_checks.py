@@ -5,12 +5,32 @@
 import abc
 import collections.abc
 import unittest
+from unittest.mock import patch
 
 import pure_interface
 import pure_interface.errors
+import pure_interface.interface as interface_module
 
 
 class TestNoContentChecks(unittest.TestCase):
+    def test_simple_empty_functions_do_not_use_extended_check(self):
+        def empty_with_pass():
+            pass
+
+        def empty_with_docstring():
+            """A comment."""
+
+        def empty_with_docstring_and_pass():
+            """A comment."""
+            pass
+
+        with patch.object(interface_module, "_is_not_implemented_function") as extended_check:
+            for func in (empty_with_pass, empty_with_docstring, empty_with_docstring_and_pass):
+                with self.subTest(func=func.__name__):
+                    self.assertTrue(interface_module._is_empty_function(func))
+
+            extended_check.assert_not_called()
+
     def test_empty_function_passes(self):
         class IAnimal(pure_interface.Interface):
             def speak(self, volume):

@@ -10,7 +10,6 @@ from __future__ import absolute_import, division, print_function
 
 import abc
 import collections
-import dis
 import functools
 import inspect
 import sys
@@ -34,6 +33,8 @@ from typing import (
     TypeVar,
     cast,
 )
+
+import opcode
 
 from .errors import AdaptionError, InterfaceError
 
@@ -231,6 +232,49 @@ def _unwrap_function(func: Any) -> Any:
     return func
 
 
+def _bytecode_instructions(code_obj: types.CodeType) -> List[Tuple[str, int]]:
+    instructions = []
+    extended_arg = 0
+    byte_code = code_obj.co_code
+    for offset in range(0, len(byte_code), 2):
+        op = byte_code[offset]
+        arg = byte_code[offset + 1]
+        opname = opcode.opname[op]
+        if opname == "CACHE":
+            continue
+        if opname == "EXTENDED_ARG":
+            extended_arg = (extended_arg << 8) | arg
+            continue
+        instructions.append((opname, (extended_arg << 8) | arg))
+        extended_arg = 0
+    return instructions
+
+
+def _is_none_constant(code_obj: types.CodeType, instruction: Tuple[str, int]) -> bool:
+    opname, arg = instruction
+    if opname in ("LOAD_CONST", "RETURN_CONST"):
+        return arg < len(code_obj.co_consts) and code_obj.co_consts[arg] is None
+    if opname == "LOAD_COMMON_CONSTANT":
+        common_constants = getattr(opcode, "_common_constants", ())
+        return arg < len(common_constants) and common_constants[arg] is None
+    return False
+
+
+def _normalized_bytecode(code_obj: types.CodeType) -> List[Tuple[str, int]]:
+    instructions = _bytecode_instructions(code_obj)
+    while instructions and instructions[0][0] in ("GEN_START", "RESUME", "NOP"):
+        instructions.pop(0)
+    if instructions and instructions[0][0] == "RETURN_GENERATOR":
+        instructions.pop(0)
+        if instructions and instructions[0][0] == "POP_TOP":
+            instructions.pop(0)
+        while instructions and instructions[0][0] in ("RESUME", "NOP"):
+            instructions.pop(0)
+        if len(instructions) > 2 and instructions[-2][0] == "CALL_INTRINSIC_1" and instructions[-1][0] == "RERAISE":
+            instructions = instructions[:-2]
+    return instructions
+
+
 def _is_empty_function(func: Any, unwrap: bool = False) -> bool:
     """Return True if func is considered empty.
     All functions with no return statement have an implicit return None - this is explicit in the code object.
@@ -247,72 +291,27 @@ def _is_empty_function(func: Any, unwrap: bool = False) -> bool:
         # This callable is something else - assume it is OK.
         return True
 
-    # quick check
-    byte_code = code_obj.co_code
-    if byte_code.startswith(b"\x81\x01"):
-        byte_code = byte_code[2:]  # remove GEN_START async def opcode
-    if byte_code.startswith(b"\x97\x00"):
-        byte_code = byte_code[2:]  # remove RESUME opcode added in 3.11
-    if byte_code.startswith(b"\t\x00"):
-        byte_code = byte_code[2:]  # remove NOP opcode
-    if byte_code.startswith(b"K\x00"):
-        byte_code = byte_code[2:]  # remove RETURN_GENERATOR async def opcode in py311
-        if byte_code.startswith(b"\x01"):
-            byte_code = byte_code[2:]  # remove POP_TOP
-    if byte_code.startswith(b"\x97\x00"):
-        byte_code = byte_code[2:]  # remove RESUME opcode added in 3.11
-    if byte_code.startswith(b"\t\x00"):
-        byte_code = byte_code[2:]  # remove NOP opcode
-    if byte_code in (b"d\x00\x00S", b"d\x00S\x00") and code_obj.co_consts[0] is None:
+    instructions = _normalized_bytecode(code_obj)
+    if len(instructions) == 2 and _is_none_constant(code_obj, instructions[0]) and instructions[1][0] == "RETURN_VALUE":
         return True
-    if byte_code in (b"d\x01\x00S", b"d\x01S\x00") and code_obj.co_consts[1] is None:
+    if len(instructions) == 1 and _is_none_constant(code_obj, instructions[0]):
         return True
-    if byte_code == b"y\x00" and code_obj.co_consts[0] is None:  # RETURN_CONST in 3.12+
-        return True
-    # convert bytes to instructions
-    instructions = list(dis.get_instructions(code_obj))
-    if len(instructions) < 2:
-        return True  # this never happens
-    if instructions[0].opname == "GEN_START":
-        instructions.pop(0)
-    if instructions[0].opname == "RESUME":
-        instructions.pop(0)
-    if instructions[0].opname == "NOP":
-        instructions.pop(0)
-    if instructions[0].opname == "RETURN_GENERATOR":
-        instructions.pop(0)
-        if instructions[0].opname == "POP_TOP":
-            instructions.pop(0)
-        # All generator functions end with these 2 opcodes in 3.12+
-        if (
-            len(instructions) > 2
-            and instructions[-2].opname == "CALL_INTRINSIC_1"
-            and instructions[-1].opname == "RERAISE"
-        ):
-            instructions = instructions[:-2]  # remove last 2 instructions
-    if instructions[0].opname == "RESUME":
-        instructions.pop(0)
-    if instructions[0].opname == "NOP":
-        instructions.pop(0)
-    if instructions[-1].opname == "RETURN_VALUE":  # returns TOS (top of stack)
-        instruction = instructions[-2]
-        if not (instruction.opname == "LOAD_CONST" and code_obj.co_consts[instruction.arg] is None):  # TOS is None
-            return False  # return is not None
-        instructions = instructions[:-2]
-    if (
-        len(instructions) > 0 and instructions[-1].opname == "RETURN_CONST" and instructions[-1].argval is None
-    ):  # returns constant
-        instructions.pop(-1)
-    if len(instructions) == 0:
-        return True
-    # look for raise NotImplementedError
-    if instructions[-1].opname == "RAISE_VARARGS":
-        # the thing we are raising should be the result of __call__  (instantiating exception object)
-        if instructions[-2].opname in ("CALL_FUNCTION", "CALL"):
-            for instr in instructions[-3::-1]:
-                if instr.opname == "LOAD_GLOBAL":
-                    return bool(instr.argval == "NotImplementedError")
+    return _is_not_implemented_function(code_obj, instructions)
 
+
+def _is_not_implemented_function(code_obj: types.CodeType, instructions: List[Tuple[str, int]]) -> bool:
+    # look for raise NotImplementedError
+    if instructions[-1][0] == "RAISE_VARARGS":
+        # the thing we are raising should be the result of __call__  (instantiating exception object)
+        if len(instructions) >= 2 and instructions[-2][0] in ("CALL_FUNCTION", "CALL"):
+            for opname, arg in reversed(instructions[:-2]):
+                if opname == "LOAD_GLOBAL":
+                    if sys.version_info >= (3, 11):
+                        arg >>= 1
+                    return arg < len(code_obj.co_names) and code_obj.co_names[arg] == "NotImplementedError"
+                if opname == "LOAD_COMMON_CONSTANT":
+                    common_constants = getattr(opcode, "_common_constants", ())
+                    return arg < len(common_constants) and common_constants[arg] is NotImplementedError
     return False
 
 
