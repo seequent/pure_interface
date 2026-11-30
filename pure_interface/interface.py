@@ -12,7 +12,6 @@ import abc
 import collections
 import functools
 import inspect
-import opcode
 import sys
 import types
 import warnings
@@ -35,12 +34,15 @@ from typing import (
     cast,
 )
 
+import opcode
+
 from .errors import AdaptionError, InterfaceError
 
 is_development = not hasattr(sys, "frozen")
 missing_method_warnings: List[str] = []
 
 _T = TypeVar("_T")
+
 
 def set_is_development(is_dev: bool) -> None:
     global is_development
@@ -268,11 +270,7 @@ def _normalized_bytecode(code_obj: types.CodeType) -> List[Tuple[str, int]]:
             instructions.pop(0)
         while instructions and instructions[0][0] in ("RESUME", "NOP"):
             instructions.pop(0)
-        if (
-            len(instructions) > 2
-            and instructions[-2][0] == "CALL_INTRINSIC_1"
-            and instructions[-1][0] == "RERAISE"
-        ):
+        if len(instructions) > 2 and instructions[-2][0] == "CALL_INTRINSIC_1" and instructions[-1][0] == "RERAISE":
             instructions = instructions[:-2]
     return instructions
 
@@ -294,11 +292,7 @@ def _is_empty_function(func: Any, unwrap: bool = False) -> bool:
         return True
 
     instructions = _normalized_bytecode(code_obj)
-    if (
-        len(instructions) == 2
-        and _is_none_constant(code_obj, instructions[0])
-        and instructions[1][0] == "RETURN_VALUE"
-    ):
+    if len(instructions) == 2 and _is_none_constant(code_obj, instructions[0]) and instructions[1][0] == "RETURN_VALUE":
         return True
     if len(instructions) == 1 and _is_none_constant(code_obj, instructions[0]):
         return True
